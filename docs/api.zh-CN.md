@@ -16,6 +16,7 @@
 | `clients[].webhook`、`webhookSecret` | 回调接收地址使用 HTTPS，独立签名密钥至少 24 字节。令牌与签名密钥支持从环境变量读取。 |
 | `networks` | EVM 使用十进制 chain ID，Solana 使用集群名，其余链使用网络名。Solana 还须配置 genesis hash 和允许代付的公钥。 |
 | `workers`、`trackingHours` | 默认 4 个工作实例。EVM 和五条原生链默认在未见入块时跟踪 24 小时。Solana 按 blockhash 有效窗口与最终链历史判断。 |
+| `retentionHours` | 默认 `0`（关闭）。大于 0 时，超过该小时数的已关闭任务和已投递通知历史会被清理；未投递的 outbox 事件及其任务会保留。长期运行部署应显式配置。 |
 | `defaultProbeFile` | 内置节点的准入探针，路径相对于配置文件。兼容旧键 `publicNodeProbeFile`。 |
 
 配置一个可接收回调的业务客户端（部署前设置两个环境变量）：

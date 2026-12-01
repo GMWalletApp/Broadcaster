@@ -81,6 +81,9 @@ func (s *Service) claimBatch(ctx context.Context, limit int) ([]Task, string, er
 		}
 		return nil
 	})
+	if err == nil {
+		slog.Debug("claimed due tasks", "count", len(tasks), "limit", limit)
+	}
 	return tasks, token, err
 }
 
@@ -100,9 +103,11 @@ func (s *Service) refreshLease(ctx context.Context, token string) error {
 	if e != nil {
 		return e
 	}
-	if affected(r) == 0 {
+	n := affected(r)
+	if n == 0 {
 		return lostLease
 	}
+	slog.Debug("renewed task leases", "count", n)
 	return nil
 }
 
@@ -228,6 +233,11 @@ func (s *Service) Run(ctx context.Context) {
 	if s.cfg.BroadcastNotifications != nil {
 		wg.Go(func() { s.globalNotifications(ctx) })
 	}
+	if s.cfg.RetentionHours > 0 {
+		wg.Go(func() { s.retention(ctx) })
+	} else {
+		slog.Info("task retention disabled")
+	}
 	// Isolate receivers: a slow merchant callback cannot delay another merchant.
 	for _, client := range s.cfg.Clients {
 		if client.Webhook != "" {
@@ -253,7 +263,7 @@ func (s *Service) Run(ctx context.Context) {
 						err := s.process(job, &tasks[i], token)
 						cancel()
 						if err != nil && !errors.Is(err, lostLease) && ctx.Err() == nil {
-							slog.Warn("worker step failed", "task", tasks[i].ID, "error", err)
+							slog.Warn("worker step failed", "task", tasks[i].ID, "family", tasks[i].Family, "network", tasks[i].Network, "state", tasks[i].State, "error", err)
 						}
 						if err != nil && firstErr == nil {
 							firstErr = err

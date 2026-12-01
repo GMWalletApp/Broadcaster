@@ -47,6 +47,7 @@ type Config struct {
 	Clients                []Client           `json:"clients"`
 	Workers                int                `json:"workers"`
 	TrackingHours          int                `json:"trackingHours"`
+	RetentionHours         int                `json:"retentionHours"`
 }
 
 type Authorization struct {
