@@ -58,6 +58,19 @@ func Open(ctx context.Context, path string) (*Store, error) {
 
 func (s *Store) Close() { s.db.Close() }
 
+// hasDueTask avoids opening an immediate write transaction just to discover
+// that every worker is early. The atomic claim below repeats the predicate and
+// still owns the lease/serialization boundary.
+func (s *Store) hasDueTask(ctx context.Context) (bool, error) {
+	now := time.Now().UnixMilli()
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) LIMIT 1`, now, now).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *Store) atomic(ctx context.Context, fn func(*sql.Tx) error) error {
 	return s.transaction(ctx, false, fn)
 }
