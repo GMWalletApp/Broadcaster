@@ -2,7 +2,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_nonce ON tasks(network,sender,len
  WHERE family='evm' AND state<>'CLOSED';
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due) WHERE state<>'CLOSED';
 CREATE INDEX IF NOT EXISTS tasks_claim_due ON tasks(due,created) WHERE state<>'CLOSED';
-CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(owner_id,network,sender,state,length(nonce),nonce);
+CREATE INDEX IF NOT EXISTS tasks_queue_open ON tasks(owner_id,network,sender,length(nonce),nonce) WHERE state<>'CLOSED';
 CREATE TABLE IF NOT EXISTS versions (
  network text NOT NULL, hash text NOT NULL, task text NOT NULL REFERENCES tasks(id),
  raw text NOT NULL, state text NOT NULL, blockhash text NOT NULL, intent text NOT NULL,

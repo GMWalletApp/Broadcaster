@@ -35,7 +35,7 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 2 {
+	if version > 3 {
 		return errors.New("unsupported database version")
 	}
 	if version == 0 {
@@ -54,6 +54,13 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 			return err
 		}
 	}
+	if version < 3 {
+		// The old queue index put state before the ordering columns, forcing a
+		// temporary sort. The partial replacement is created below.
+		if _, err = tx.ExecContext(ctx, "DROP INDEX IF EXISTS tasks_queue"); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, tasksDDL+schema); err != nil {
 		return err
 	}
@@ -62,7 +69,7 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, "PRAGMA user_version=2"); err != nil {
+	if _, err = tx.ExecContext(ctx, "PRAGMA user_version=3"); err != nil {
 		return err
 	}
 	return tx.Commit()
