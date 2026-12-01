@@ -13,32 +13,97 @@ const leaseDuration = 2 * time.Minute
 
 var lostLease = errors.New("task lease was superseded")
 
-func (s *Service) claim(ctx context.Context) (Task, string, error) {
+const claimBatchSize = 4
+
+// taskBudget leaves a margin before the 2-minute lease so a task cannot
+// outlive the claim while another worker is able to take it.
+const taskBudget = leaseDuration - 20*time.Second
+
+// claimBatch reserves up to limit due tasks in one immediate transaction.
+// A single lease token is safe because finish fences on both task id and token;
+// the batch keeps all rows at the same lease deadline and cuts the number of
+// empty/single-row claim transactions under load.
+func (s *Service) claimBatch(ctx context.Context, limit int) ([]Task, string, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	if limit > 32 {
+		limit = 32
+	}
+	due, e := s.Store.hasDueTask(ctx)
+	if e != nil {
+		return nil, "", e
+	}
+	if !due {
+		return nil, "", notFound
+	}
 	token := id()
-	var t Task
-	now := time.Now().UnixMilli()
+	leaseUntil := time.Now().Add(leaseDuration).UnixMilli()
+	var tasks []Task
 	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
-		var e error
-		t, e = scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY due,created LIMIT 1", now, now))
+		now := time.Now().UnixMilli()
+		rows, e := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY due,created LIMIT ?", now, now, limit)
 		if e != nil {
 			return e
 		}
-		_, e = tx.ExecContext(ctx, "UPDATE tasks SET lease=?,lease_until=? WHERE id=?", token, time.Now().Add(leaseDuration).UnixMilli(), t.ID)
-		if e != nil {
+		for rows.Next() {
+			t, e := scanTask(rows)
+			if e != nil {
+				rows.Close()
+				return e
+			}
+			tasks = append(tasks, t)
+		}
+		if e = rows.Err(); e != nil {
+			rows.Close()
 			return e
 		}
-		// Leftover calls are ambiguous after a process dies. Never infer rejection.
-		_, e = tx.ExecContext(ctx, "UPDATE deliveries SET state='UNKNOWN',detail='interrupted broadcast' WHERE task=? AND state='IN_FLIGHT'", t.ID)
-		if e != nil {
-			return e
+		rows.Close()
+		if len(tasks) == 0 {
+			return notFound
 		}
-		if _, e = tx.ExecContext(ctx, "UPDATE versions SET state='SUBMISSION_UNKNOWN' WHERE task=? AND state='BROADCASTING'", t.ID); e != nil {
-			return e
+		for i := range tasks {
+			t := &tasks[i]
+			if _, e = tx.ExecContext(ctx, "UPDATE tasks SET lease=?,lease_until=? WHERE id=?", token, leaseUntil, t.ID); e != nil {
+				return e
+			}
+			// Leftover calls are ambiguous after a process dies. Never infer rejection.
+			if _, e = tx.ExecContext(ctx, "UPDATE deliveries SET state='UNKNOWN',detail='interrupted broadcast' WHERE task=? AND state='IN_FLIGHT'", t.ID); e != nil {
+				return e
+			}
+			if _, e = tx.ExecContext(ctx, "UPDATE versions SET state='SUBMISSION_UNKNOWN' WHERE task=? AND state='BROADCASTING'", t.ID); e != nil {
+				return e
+			}
+			t.Versions, e = versions(ctx, tx, t.ID)
+			if e != nil {
+				return e
+			}
 		}
-		t.Versions, e = versions(ctx, tx, t.ID)
-		return e
+		return nil
 	})
-	return t, token, err
+	return tasks, token, err
+}
+
+func (s *Service) claim(ctx context.Context) (Task, string, error) {
+	tasks, token, err := s.claimBatch(ctx, 1)
+	if err != nil {
+		return Task{}, "", err
+	}
+	return tasks[0], token, nil
+}
+
+// refreshLease extends the lease for the rest of a claimed batch. A batch is
+// processed sequentially, so a slow task near the end must not let the shared
+// lease expire while another worker is still waiting for it.
+func (s *Service) refreshLease(ctx context.Context, token string) error {
+	r, e := s.Store.db.ExecContext(ctx, "UPDATE tasks SET lease_until=? WHERE lease=? AND state<>'CLOSED'", time.Now().Add(leaseDuration).UnixMilli(), token)
+	if e != nil {
+		return e
+	}
+	if affected(r) == 0 {
+		return lostLease
+	}
+	return nil
 }
 
 // Recovered tasks can predate today's intake checks. Only immutable signed
@@ -116,6 +181,28 @@ func (s *Service) process(ctx context.Context, t *Task, token string) error {
 	return s.finish(ctx, *t, token, u)
 }
 
+func (s *Service) signal() {
+	// Wake one waiter. If all workers are busy the token is dropped and the
+	// normal due timer still provides the fallback.
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) waitForWork(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-s.wake:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
 func wait(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -150,16 +237,34 @@ func (s *Service) Run(ctx context.Context) {
 	for range s.cfg.Workers {
 		wg.Go(func() {
 			for ctx.Err() == nil {
-				t, token, e := s.claim(ctx)
+				tasks, token, e := s.claimBatch(ctx, claimBatchSize)
 				if e == nil {
-					job, cancel := context.WithTimeout(ctx, leaseDuration-10*time.Second)
-					e = s.process(job, &t, token)
-					cancel()
+					var firstErr error
+					leaseUntil := time.Now().Add(leaseDuration)
+					for i := range tasks {
+						if time.Until(leaseUntil) < taskBudget {
+							if err := s.refreshLease(ctx, token); err != nil {
+								firstErr = err
+								break
+							}
+							leaseUntil = time.Now().Add(leaseDuration)
+						}
+						job, cancel := context.WithTimeout(ctx, taskBudget)
+						err := s.process(job, &tasks[i], token)
+						cancel()
+						if err != nil && !errors.Is(err, lostLease) && ctx.Err() == nil {
+							slog.Warn("worker step failed", "task", tasks[i].ID, "error", err)
+						}
+						if err != nil && firstErr == nil {
+							firstErr = err
+						}
+					}
+					e = firstErr
 				}
 				if e != nil && !errors.Is(e, notFound) && !errors.Is(e, lostLease) && ctx.Err() == nil {
-					slog.Warn("worker step failed", "task", t.ID, "error", e)
+					slog.Warn("worker batch failed", "error", e)
 				}
-				if e != nil && !wait(ctx, 300*time.Millisecond) {
+				if e != nil && !s.waitForWork(ctx, 300*time.Millisecond) {
 					return
 				}
 			}

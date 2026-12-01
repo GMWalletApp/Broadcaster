@@ -166,6 +166,7 @@ func (s *Service) evmSubmit(w http.ResponseWriter, r *http.Request, c Client) er
 		t, created, e = s.Store.submit(r.Context(), t, v)
 	}
 	if e == nil {
+		s.signal()
 		receipt(w, t, v.Hash, created)
 	}
 	return e
@@ -213,6 +214,7 @@ func (s *Service) solSubmit(w http.ResponseWriter, r *http.Request, c Client) er
 		t, created, e = s.Store.submit(r.Context(), t, v)
 	}
 	if e == nil {
+		s.signal()
 		receipt(w, t, v.Hash, created)
 	}
 	return e
@@ -270,6 +272,7 @@ func (s *Service) force(w http.ResponseWriter, r *http.Request, c Client) error 
 		return err
 	})
 	if e == nil {
+		s.signal()
 		receipt(w, t, hash, true)
 	}
 	return e

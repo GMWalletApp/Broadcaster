@@ -28,20 +28,13 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		t.Evidence = bodyJSON(evidence)
 	}
 	t.Revision++
-	delay := 3 * time.Second
-	if t.Reason == "NO_AVAILABLE_PROVIDER" || t.State == "CHECKING_EXPIRY" {
-		delay = time.Second
-	}
-	if u.bump {
-		delay = 30 * time.Second
-	}
-	t.Next = time.Now().Add(delay)
+	t.Next = time.Now().Add(nextTaskDue(t, u))
 	due := t.Next.UnixMilli()
 	if t.State == "CLOSED" {
 		t.Next = time.Time{}
 		due = 0
 	}
-	return s.Store.atomic(ctx, func(tx *sql.Tx) error {
+	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
 		r, e := tx.ExecContext(ctx, `UPDATE tasks
             SET state=?, outcome=?, winner=?, consuming=?, execution=?, reason=?,
                 evidence=?, revision=?, due=?, forced=CASE WHEN ? THEN false ELSE forced END,
@@ -125,4 +118,24 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		}
 		return nil
 	})
+	if err == nil && t.State == "CLOSED" {
+		s.signal()
+	}
+	return err
+}
+
+func nextTaskDue(t Task, u update) time.Duration {
+	// New tasks spend their first seconds in the hot path: broadcast, receipt
+	// lookup, and auth diagnosis. A shorter due cuts the old fixed 3s wait.
+	// Old or terminal-adjacent tasks fall back to the normal 3s cadence.
+	if u.bump {
+		return 30 * time.Second
+	}
+	if u.state == "CHECKING_EXPIRY" || u.reason == "NO_AVAILABLE_PROVIDER" || u.reason == "NONCE_GAP" {
+		return time.Second
+	}
+	if (u.state == "TRACKING" || u.state == "CONFIRMING" || u.state == "READY") && !t.Created.IsZero() && time.Since(t.Created) < 15*time.Second {
+		return 500 * time.Millisecond
+	}
+	return 3 * time.Second
 }
