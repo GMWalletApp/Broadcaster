@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -166,6 +167,7 @@ func (s *Service) evmSubmit(w http.ResponseWriter, r *http.Request, c Client) er
 		t, created, e = s.Store.submit(r.Context(), t, v)
 	}
 	if e == nil {
+		slog.Debug("transaction accepted", "task", t.ID, "family", t.Family, "network", t.Network, "state", t.State)
 		s.signal()
 		receipt(w, t, v.Hash, created)
 	}
@@ -214,6 +216,7 @@ func (s *Service) solSubmit(w http.ResponseWriter, r *http.Request, c Client) er
 		t, created, e = s.Store.submit(r.Context(), t, v)
 	}
 	if e == nil {
+		slog.Debug("transaction accepted", "task", t.ID, "family", t.Family, "network", t.Network, "state", t.State)
 		s.signal()
 		receipt(w, t, v.Hash, created)
 	}
@@ -272,6 +275,7 @@ func (s *Service) force(w http.ResponseWriter, r *http.Request, c Client) error 
 		return err
 	})
 	if e == nil {
+		slog.Info("task force requested", "task", t.ID, "network", t.Network, "client", c.Name)
 		s.signal()
 		receipt(w, t, hash, true)
 	}

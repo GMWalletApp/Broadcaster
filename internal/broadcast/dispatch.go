@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 )
@@ -119,6 +120,7 @@ func (s *Service) recordBatch(ctx context.Context, items []recordItem) error {
 	if err == nil {
 		return nil
 	}
+	slog.Warn("record batch failed; retrying results individually", "items", len(items), "error", err)
 	// A failed batched commit must not discard results from providers that
 	// were already acknowledged. Retry each result in its own transaction;
 	// the operations are idempotent, so the fallback is safe after a failed
@@ -237,6 +239,7 @@ func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update
 	for range jobs {
 		c := <-ch
 		items = append(items, recordItem{job: c.job, result: c.result, elapsed: c.elapsed})
+		slog.Debug("provider delivery", "task", t.ID, "provider", c.job.Provider, "state", c.result.state, "latencyMs", c.elapsed.Milliseconds())
 		switch c.result.state {
 		case "ACCEPTED", "ALREADY_KNOWN":
 			accepted = true

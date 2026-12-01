@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"time"
 )
 
@@ -118,8 +119,11 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		}
 		return nil
 	})
-	if err == nil && t.State == "CLOSED" {
-		s.signal()
+	if err == nil {
+		slog.Debug("task transition committed", "task", t.ID, "family", t.Family, "network", t.Network, "state", t.State, "outcome", t.Outcome, "reason", t.Reason)
+		if t.State == "CLOSED" {
+			s.signal()
+		}
 	}
 	return err
 }
