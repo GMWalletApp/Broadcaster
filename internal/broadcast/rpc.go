@@ -160,6 +160,7 @@ func classify(err error) sendResult {
 	// the same words and are not evidence that the node accepted the bytes.
 	switch msg {
 	case "already known", "alreadyknown", "already known transaction", "known transaction",
+		"transaction already imported",
 		"alreadyprocessed", "already processed", "this transaction has already been processed",
 		"transaction simulation failed: this transaction has already been processed":
 		return sendResult{state: "ALREADY_KNOWN", detail: err.Error()}

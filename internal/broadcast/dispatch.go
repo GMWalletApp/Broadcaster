@@ -255,7 +255,10 @@ func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update
 			}
 		}
 	}
-	if e = s.recordBatch(ctx, items); e != nil {
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	e = s.recordBatch(recordCtx, items)
+	cancel()
+	if e != nil {
 		return u, e
 	}
 	switch {

@@ -55,7 +55,7 @@ func (s *Service) observe(ctx context.Context, task *Task, endpoints []Endpoint)
 		if v.err != nil {
 			continue
 		}
-		if selected == nil || preferView(v.next, selected.next) {
+		if selected == nil || preferChainView(v, selected) {
 			selected = v
 		}
 	}
@@ -140,6 +140,28 @@ func (u update) blockhashExpired() bool {
 
 func differentExecutions(a, b update) bool {
 	return a.execution != b.execution && a.execution != "PENDING" && b.execution != "PENDING"
+}
+
+func preferChainView(candidate, current *chainView) bool {
+	if preferView(candidate.next, current.next) {
+		return true
+	}
+	if preferView(current.next, candidate.next) {
+		return false
+	}
+	return resolvedAuthCount(candidate.task) > resolvedAuthCount(current.task)
+}
+
+func resolvedAuthCount(t Task) int {
+	n := 0
+	for i := range t.Versions {
+		for _, a := range t.Versions[i].Authorizations {
+			if a.Result != "" && a.Result != "UNKNOWN" {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func preferView(candidate, current update) bool {

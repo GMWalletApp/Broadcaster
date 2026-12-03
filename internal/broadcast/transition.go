@@ -29,18 +29,22 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		t.Evidence = bodyJSON(evidence)
 	}
 	t.Revision++
-	t.Next = time.Now().Add(nextTaskDue(t, u))
+	now := time.Now()
+	t.Next = now.Add(nextTaskDue(t, u))
 	due := t.Next.UnixMilli()
+	var closedAt any
 	if t.State == "CLOSED" {
 		t.Next = time.Time{}
 		due = 0
+		closedAt = now.UnixMilli()
 	}
+	var wokeSenderQueue bool
 	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
 		r, e := tx.ExecContext(ctx, `UPDATE tasks
             SET state=?, outcome=?, winner=?, consuming=?, execution=?, reason=?,
                 evidence=?, revision=?, due=?, forced=CASE WHEN ? THEN false ELSE forced END,
-                lease=NULL, lease_until=NULL
-            WHERE id=? AND lease=? AND revision=?`, t.State, t.Outcome, t.Winner, t.Consuming, t.Execution, t.Reason, []byte(t.Evidence), t.Revision, due, u.send && u.reason != "NO_AVAILABLE_PROVIDER", t.ID, token, t.Revision-1)
+                lease=NULL, lease_until=NULL, closed_at=?
+            WHERE id=? AND lease=? AND revision=?`, t.State, t.Outcome, t.Winner, t.Consuming, t.Execution, t.Reason, []byte(t.Evidence), t.Revision, due, u.send && u.reason != "NO_AVAILABLE_PROVIDER", closedAt, t.ID, token, t.Revision-1)
 		if e != nil {
 			return e
 		}
@@ -89,9 +93,22 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 				}
 			}
 		}
-		if t.State == "CLOSED" && t.Family == EVM {
-			if _, e = tx.ExecContext(ctx, "UPDATE tasks SET due=0 WHERE network=? AND sender=? AND state='QUEUED'", t.Network, t.Sender); e != nil {
-				return e
+		if t.Family == EVM {
+			pendingSent := false
+			if u.send {
+				for i := range t.Versions {
+					if t.Versions[i].Hash == t.Active && t.Versions[i].State == "PENDING" {
+						pendingSent = true
+						break
+					}
+				}
+			}
+			if t.State == "CLOSED" || pendingSent {
+				rQueue, e := tx.ExecContext(ctx, "UPDATE tasks SET due=0 WHERE family='evm' AND network=? AND sender=? AND state='QUEUED'", t.Network, t.Sender)
+				if e != nil {
+					return e
+				}
+				wokeSenderQueue = affected(rQueue) > 0
 			}
 		}
 		if s.cfg.BroadcastNotifications != nil && t.Winner != "" {
@@ -121,7 +138,7 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 	})
 	if err == nil {
 		slog.Debug("task transition committed", "task", t.ID, "family", t.Family, "network", t.Network, "state", t.State, "outcome", t.Outcome, "reason", t.Reason)
-		if t.State == "CLOSED" {
+		if t.State == "CLOSED" || wokeSenderQueue {
 			s.signal()
 		}
 	}

@@ -42,7 +42,7 @@ func (s *Service) claimBatch(ctx context.Context, limit int) ([]Task, string, er
 	var tasks []Task
 	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UnixMilli()
-		rows, e := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY due,created LIMIT ?", now, now, limit)
+		rows, e := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY due,length(nonce),nonce,created LIMIT ?", now, now, limit)
 		if e != nil {
 			return e
 		}
@@ -93,22 +93,6 @@ func (s *Service) claim(ctx context.Context) (Task, string, error) {
 		return Task{}, "", err
 	}
 	return tasks[0], token, nil
-}
-
-// refreshLease extends the lease for the rest of a claimed batch. A batch is
-// processed sequentially, so a slow task near the end must not let the shared
-// lease expire while another worker is still waiting for it.
-func (s *Service) refreshLease(ctx context.Context, token string) error {
-	r, e := s.Store.db.ExecContext(ctx, "UPDATE tasks SET lease_until=? WHERE lease=? AND state<>'CLOSED'", time.Now().Add(leaseDuration).UnixMilli(), token)
-	if e != nil {
-		return e
-	}
-	n := affected(r)
-	if n == 0 {
-		return lostLease
-	}
-	slog.Debug("renewed task leases", "count", n)
-	return nil
 }
 
 // Recovered tasks can predate today's intake checks. Only immutable signed
@@ -219,6 +203,17 @@ func wait(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+type claimedTask struct {
+	task  Task
+	token string
+}
+
+func (s *Service) releaseLease(taskID, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = s.Store.db.ExecContext(ctx, "UPDATE tasks SET lease=NULL,lease_until=NULL WHERE id=? AND lease=? AND state<>'CLOSED'", taskID, token)
+}
+
 func (s *Service) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Go(func() { s.admitConfiguredDefaults(ctx) })
@@ -244,41 +239,70 @@ func (s *Service) Run(ctx context.Context) {
 			wg.Go(func() { s.notifications(ctx, client) })
 		}
 	}
-	for range s.cfg.Workers {
+	workers := max(s.cfg.Workers, 1)
+	slots := make(chan struct{}, workers)
+	for range workers {
+		slots <- struct{}{}
+	}
+	work := make(chan claimedTask, workers)
+	for range workers {
 		wg.Go(func() {
-			for ctx.Err() == nil {
-				tasks, token, e := s.claimBatch(ctx, claimBatchSize)
-				if e == nil {
-					var firstErr error
-					leaseUntil := time.Now().Add(leaseDuration)
-					for i := range tasks {
-						if time.Until(leaseUntil) < taskBudget {
-							if err := s.refreshLease(ctx, token); err != nil {
-								firstErr = err
-								break
-							}
-							leaseUntil = time.Now().Add(leaseDuration)
-						}
-						job, cancel := context.WithTimeout(ctx, taskBudget)
-						err := s.process(job, &tasks[i], token)
-						cancel()
-						if err != nil && !errors.Is(err, lostLease) && ctx.Err() == nil {
-							slog.Warn("worker step failed", "task", tasks[i].ID, "family", tasks[i].Family, "network", tasks[i].Network, "state", tasks[i].State, "error", err)
-						}
-						if err != nil && firstErr == nil {
-							firstErr = err
-						}
-					}
-					e = firstErr
+			for item := range work {
+				if ctx.Err() != nil {
+					s.releaseLease(item.task.ID, item.token)
+					slots <- struct{}{}
+					continue
 				}
-				if e != nil && !errors.Is(e, notFound) && !errors.Is(e, lostLease) && ctx.Err() == nil {
-					slog.Warn("worker batch failed", "error", e)
+				job, cancel := context.WithTimeout(ctx, taskBudget)
+				err := s.process(job, &item.task, item.token)
+				cancel()
+				if err != nil && !errors.Is(err, lostLease) && ctx.Err() == nil {
+					slog.Warn("worker step failed", "task", item.task.ID, "family", item.task.Family, "network", item.task.Network, "state", item.task.State, "error", err)
 				}
-				if e != nil && !s.waitForWork(ctx, 300*time.Millisecond) {
-					return
+				slots <- struct{}{}
+				if err == nil {
+					s.signal()
 				}
 			}
 		})
 	}
+	wg.Go(func() {
+		defer close(work)
+		batchCap := min(claimBatchSize, workers)
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-slots:
+			}
+			if ctx.Err() != nil {
+				slots <- struct{}{}
+				return
+			}
+			want := 1
+			for want < batchCap {
+				select {
+				case <-slots:
+					want++
+				default:
+					goto claimNow
+				}
+			}
+		claimNow:
+			tasks, token, e := s.claimBatch(ctx, want)
+			for range want - len(tasks) {
+				slots <- struct{}{}
+			}
+			for i := range tasks {
+				work <- claimedTask{task: tasks[i], token: token}
+			}
+			if e != nil && !errors.Is(e, notFound) && !errors.Is(e, lostLease) && ctx.Err() == nil {
+				slog.Warn("worker batch failed", "error", e)
+			}
+			if (e != nil || len(tasks) < want) && !s.waitForWork(ctx, 300*time.Millisecond) {
+				return
+			}
+		}
+	})
 	wg.Wait()
 }

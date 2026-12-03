@@ -35,22 +35,26 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 3 {
+	if version > 4 {
 		return errors.New("unsupported database version")
 	}
-	if version == 0 {
-		var existing bool
-		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tasks' AND type='table')").Scan(&existing); err != nil {
+	var existing bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tasks' AND type='table')").Scan(&existing); err != nil {
+		return err
+	}
+	if version == 0 && existing {
+		if err = migrateTaskSlots(ctx, tx); err != nil {
 			return err
 		}
-		if existing {
-			if err = migrateTaskSlots(ctx, tx); err != nil {
-				return err
-			}
-		}
 	}
-	if version < 2 {
+	if version < 4 {
 		if _, err = tx.ExecContext(ctx, "DROP INDEX IF EXISTS tasks_due"); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DROP INDEX IF EXISTS tasks_claim_due"); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DROP INDEX IF EXISTS tasks_closed_retention"); err != nil {
 			return err
 		}
 	}
@@ -58,6 +62,20 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 		// The old queue index put state before the ordering columns, forcing a
 		// temporary sort. The partial replacement is created below.
 		if _, err = tx.ExecContext(ctx, "DROP INDEX IF EXISTS tasks_queue"); err != nil {
+			return err
+		}
+	}
+	if version < 4 && existing {
+		var hasClosedAt bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='closed_at')").Scan(&hasClosedAt); err != nil {
+			return err
+		}
+		if !hasClosedAt {
+			if _, err = tx.ExecContext(ctx, "ALTER TABLE tasks ADD COLUMN closed_at integer"); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE tasks SET closed_at=created WHERE state='CLOSED' AND closed_at IS NULL"); err != nil {
 			return err
 		}
 	}
@@ -69,7 +87,7 @@ func (s *Store) initialize(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, "PRAGMA user_version=3"); err != nil {
+	if _, err = tx.ExecContext(ctx, "PRAGMA user_version=4"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -101,7 +119,7 @@ func closeLegacySolanaExpiries(ctx context.Context, tx *sql.Tx) error {
 	}
 	for {
 		t, err := scanTask(tx.QueryRowContext(ctx, `UPDATE tasks SET state='CLOSED', outcome='EXPIRED', reason='BLOCKHASH_EXPIRED',
-			revision=revision+1, due=0, lease=NULL, lease_until=NULL
+			revision=revision+1, due=0, lease=NULL, lease_until=NULL, closed_at=coalesce(closed_at, created)
 			WHERE id=(SELECT id FROM tasks WHERE family='solana' AND state='RESIGN_REQUIRED' LIMIT 1)
 			RETURNING `+taskColumns))
 		if errors.Is(err, notFound) {
