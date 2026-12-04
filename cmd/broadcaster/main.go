@@ -143,7 +143,7 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	slog.Info("serving broadcaster", "address", c.Listen)
+	slog.Info("serving broadcaster", "address", c.Listen, "retentionHours", c.RetentionHours)
 	return svc.Serve(ctx)
 }
 

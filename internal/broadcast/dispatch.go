@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 )
@@ -92,57 +93,102 @@ func (s *Service) prepare(ctx context.Context, t Task, token string) ([]dispatch
 	return jobs, e
 }
 
+type recordItem struct {
+	job     dispatch
+	result  sendResult
+	elapsed time.Duration
+}
+
 func (s *Service) record(ctx context.Context, j dispatch, r sendResult, elapsed time.Duration) error {
-	return s.Store.atomic(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, "UPDATE deliveries SET state=?,detail=?,latency=? WHERE id=?", r.state, r.detail, elapsed.Milliseconds(), j.delivery)
-		if e != nil {
-			return e
+	return s.recordBatch(ctx, []recordItem{{job: j, result: r, elapsed: elapsed}})
+}
+
+func (s *Service) recordBatch(ctx context.Context, items []recordItem) error {
+	// One transaction records all provider deliveries for a fan-out round.
+	// This avoids one immediate transaction per provider under the same task.
+	if len(items) == 0 {
+		return nil
+	}
+	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
+		for _, item := range items {
+			if err := s.recordTx(ctx, tx, item); err != nil {
+				return err
+			}
 		}
-		if r.state == "ACCEPTED" || r.state == "ALREADY_KNOWN" {
-			if s.cfg.BroadcastNotifications != nil {
-				_, err := tx.ExecContext(ctx, `INSERT INTO broadcast_events(id,event,family,network,hash,block_key,tx_hash)
+		return nil
+	})
+	if err == nil {
+		return nil
+	}
+	slog.Warn("record batch failed; retrying results individually", "items", len(items), "error", err)
+	// A failed batched commit must not discard results from providers that
+	// were already acknowledged. Retry each result in its own transaction;
+	// the operations are idempotent, so the fallback is safe after a failed
+	// commit or a busy timeout.
+	var fallback error
+	for _, item := range items {
+		if e := s.Store.atomic(ctx, func(tx *sql.Tx) error {
+			return s.recordTx(ctx, tx, item)
+		}); e != nil {
+			fallback = errors.Join(fallback, e)
+		}
+	}
+	if fallback != nil {
+		return errors.Join(err, fallback)
+	}
+	return nil
+}
+
+func (s *Service) recordTx(ctx context.Context, tx *sql.Tx, item recordItem) error {
+	j, r, elapsed := item.job, item.result, item.elapsed
+	_, e := tx.ExecContext(ctx, "UPDATE deliveries SET state=?,detail=?,latency=? WHERE id=?", r.state, r.detail, elapsed.Milliseconds(), j.delivery)
+	if e != nil {
+		return e
+	}
+	if r.state == "ACCEPTED" || r.state == "ALREADY_KNOWN" {
+		if s.cfg.BroadcastNotifications != nil {
+			_, err := tx.ExecContext(ctx, `INSERT INTO broadcast_events(id,event,family,network,hash,block_key,tx_hash)
                     SELECT ?, 'broadcast.accepted', t.family,t.network,d.hash,'',''
                     FROM deliveries d JOIN tasks t ON t.id=d.task WHERE d.id=?
                     ON CONFLICT(event,network,hash,block_key) DO NOTHING`, id(), j.delivery)
-				if err != nil {
-					return err
-				}
+			if err != nil {
+				return err
 			}
-			// Make the first acknowledgement observable while the other calls
-			// are still running. A late acknowledgement cannot undo inclusion.
-			_, e = tx.ExecContext(ctx, `UPDATE versions SET state='PENDING'
+		}
+		// Make the first acknowledgement observable when this batch commits.
+		// A late acknowledgement cannot undo inclusion.
+		_, e = tx.ExecContext(ctx, `UPDATE versions SET state='PENDING'
                WHERE (task,hash)=(SELECT task,hash FROM deliveries WHERE id=?)
                AND state IN ('READY','QUEUED','BROADCASTING','SUBMISSION_UNKNOWN')
                AND EXISTS (SELECT 1 FROM tasks WHERE id=versions.task AND state<>'CLOSED')`, j.delivery)
-			if e != nil {
-				return e
-			}
-		}
-		var failures, level int
-		var generation int64
-		e = tx.QueryRowContext(ctx, "SELECT failures,level,generation FROM providers WHERE id=?", j.ID).Scan(&failures, &level, &generation)
-		if e != nil || generation != j.generation {
+		if e != nil {
 			return e
 		}
-		var cooldown any
-		if r.endpointFailure {
-			failures++
-			if failures == 3 {
-				level = min(level+1, 10)
-				failures = 0
-				cooldown = time.Now().Add(closeCircuitDelay(level)).UnixMilli()
-				generation++
-			}
-		} else if r.state == "ACCEPTED" || r.state == "ALREADY_KNOWN" {
+	}
+	var failures, level int
+	var generation int64
+	e = tx.QueryRowContext(ctx, "SELECT failures,level,generation FROM providers WHERE id=?", j.ID).Scan(&failures, &level, &generation)
+	if e != nil || generation != j.generation {
+		return e
+	}
+	var cooldown any
+	if r.endpointFailure {
+		failures++
+		if failures == 3 {
+			level = min(level+1, 10)
 			failures = 0
-			level = 0
+			cooldown = time.Now().Add(closeCircuitDelay(level)).UnixMilli()
+			generation++
 		}
-		_, e = tx.ExecContext(ctx, `UPDATE providers
+	} else if r.state == "ACCEPTED" || r.state == "ALREADY_KNOWN" {
+		failures = 0
+		level = 0
+	}
+	_, e = tx.ExecContext(ctx, `UPDATE providers
             SET failures=?, level=?, cooldown=?, probe_until=NULL, generation=?,
                 last_error=CASE WHEN ? THEN ? WHEN ? THEN '' ELSE last_error END
             WHERE id=?`, failures, level, cooldown, generation, r.endpointFailure, r.detail, r.state == "ACCEPTED" || r.state == "ALREADY_KNOWN", j.ID)
-		return e
-	})
+	return e
 }
 
 func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update) (update, error) {
@@ -174,27 +220,26 @@ func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update
 		return u, errors.New("missing active transaction version")
 	}
 	type completed struct {
-		provider string
-		result   sendResult
-		err      error
+		job     dispatch
+		result  sendResult
+		elapsed time.Duration
 	}
 	ch := make(chan completed, len(jobs))
 	for _, j := range jobs {
-		go func() {
+		go func(j dispatch) {
 			start := time.Now()
 			r := s.send(ctx, j.Endpoint, t.Family, *active)
-			err := s.record(ctx, j, r, time.Since(start))
-			ch <- completed{j.Provider, r, err}
-		}()
+			ch <- completed{job: j, result: r, elapsed: time.Since(start)}
+		}(j)
 	}
+	items := make([]recordItem, 0, len(jobs))
 	accepted, unknown := false, false
 	rejected := ""
 	refusals := make(map[string]string)
 	for range jobs {
 		c := <-ch
-		if c.err != nil {
-			e = c.err
-		}
+		items = append(items, recordItem{job: c.job, result: c.result, elapsed: c.elapsed})
+		slog.Debug("provider delivery", "task", t.ID, "provider", c.job.Provider, "state", c.result.state, "latencyMs", c.elapsed.Milliseconds())
 		switch c.result.state {
 		case "ACCEPTED", "ALREADY_KNOWN":
 			accepted = true
@@ -202,7 +247,7 @@ func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update
 			unknown = true
 		case "REJECTED":
 			reason := rejectionReason(t.Family, c.result.detail)
-			refusals[c.provider] = reason
+			refusals[c.job.Provider] = reason
 			if rejected == "" {
 				rejected = reason
 			} else if rejected != reason {
@@ -210,6 +255,9 @@ func (s *Service) broadcast(ctx context.Context, t *Task, token string, u update
 			}
 		}
 	}
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	e = s.recordBatch(recordCtx, items)
+	cancel()
 	if e != nil {
 		return u, e
 	}

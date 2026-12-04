@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strings"
@@ -332,7 +333,11 @@ func (s *Service) saveProvider(ctx context.Context, key, defaultID string, in Pr
 	if e != nil {
 		return p, e
 	}
-	return s.endpoint(s.Store.db.QueryRowContext(ctx, "SELECT "+endpointCols+" FROM providers WHERE id=?1", p.ID))
+	p, e = s.endpoint(s.Store.db.QueryRowContext(ctx, "SELECT "+endpointCols+" FROM providers WHERE id=?1", p.ID))
+	if e == nil {
+		slog.Info("provider configured", "provider", p.Provider, "network", p.Network, "id", p.ID)
+	}
+	return p, e
 }
 
 func (s *Service) health(ctx context.Context) {
