@@ -51,6 +51,39 @@ func TestExampleConfigResolvesSecrets(t *testing.T) {
 	}
 }
 
+func TestYAMLConfigResolvesSecrets(t *testing.T) {
+	t.Setenv("BROADCASTER_API_TOKEN", strings.Repeat("a", 32))
+	t.Setenv("BROADCASTER_ADMIN_TOKEN", strings.Repeat("b", 32))
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := []byte(`listen: 0.0.0.0:8080
+workers: 4
+trackingHours: 24
+retentionHours: 168
+networks:
+  "1":
+    family: evm
+clients:
+  - name: neo
+    token: "${BROADCASTER_API_TOKEN}"
+  - name: admin
+    token: "${BROADCASTER_ADMIN_TOKEN}"
+    admin: true
+`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := readConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != "0.0.0.0:8080" || len(c.Networks) != 1 || len(c.Clients) != 2 || !c.Clients[1].Admin {
+		t.Fatalf("unexpected YAML config: %+v", c)
+	}
+	if c.Clients[0].Token != os.Getenv("BROADCASTER_API_TOKEN") {
+		t.Fatal("YAML config did not expand the API token")
+	}
+}
+
 func TestChainScannerMainnetConfig(t *testing.T) {
 	t.Setenv("BROADCASTER_API_TOKEN", strings.Repeat("a", 32))
 	t.Setenv("BROADCASTER_ADMIN_TOKEN", strings.Repeat("b", 32))

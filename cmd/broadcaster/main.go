@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,16 +20,26 @@ import (
 	"github.com/GMWalletApp/Broadcaster/internal/broadcast"
 	"github.com/ethereum/go-ethereum/common"
 	sol "github.com/gagliardetto/solana-go"
+	"go.yaml.in/yaml/v3"
 )
 
 func readConfig(path string) (broadcast.Config, error) {
 	var c broadcast.Config
-	f, e := os.Open(path)
+	raw, e := os.ReadFile(path)
 	if e != nil {
 		return c, e
 	}
-	defer f.Close()
-	d := json.NewDecoder(f)
+	// YAML is a superset of JSON. Normalize it through JSON so the existing
+	// strict decoder remains the single source of truth for accepted fields.
+	var document any
+	if e = yaml.Unmarshal(raw, &document); e != nil {
+		return c, e
+	}
+	normalized, e := json.Marshal(document)
+	if e != nil {
+		return c, e
+	}
+	d := json.NewDecoder(bytes.NewReader(normalized))
 	d.DisallowUnknownFields()
 	// Accept the retired scanner key in existing configurations without loading
 	// credentials, validating a consumer, or starting any scanner work.
@@ -123,10 +134,14 @@ func readConfig(path string) (broadcast.Config, error) {
 func run() error {
 	path := flag.String("config", "config.json", "configuration file")
 	dbPath := flag.String("db", "broadcaster.db", "SQLite database file")
+	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
 	flag.Parse()
 	c, e := readConfig(*path)
 	if e != nil {
 		return e
+	}
+	if *checkConfig {
+		return nil
 	}
 	key, e := base64.StdEncoding.DecodeString(os.Getenv("BROADCASTER_STORAGE_KEY"))
 	if e != nil || len(key) != 32 {
