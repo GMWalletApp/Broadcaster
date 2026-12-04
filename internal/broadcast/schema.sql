@@ -1,6 +1,8 @@
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_nonce ON tasks(network,sender,length(nonce),nonce)
  WHERE family='evm' AND state<>'CLOSED';
-CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due) WHERE state<>'CLOSED';
+CREATE INDEX IF NOT EXISTS tasks_claim_due ON tasks(due,length(nonce),nonce,created) WHERE state<>'CLOSED';
+CREATE INDEX IF NOT EXISTS tasks_queue_open ON tasks(owner_id,network,sender,length(nonce),nonce) WHERE state<>'CLOSED';
+CREATE INDEX IF NOT EXISTS tasks_closed_retention ON tasks(coalesce(closed_at,created), id) WHERE state='CLOSED';
 CREATE TABLE IF NOT EXISTS versions (
  network text NOT NULL, hash text NOT NULL, task text NOT NULL REFERENCES tasks(id),
  raw text NOT NULL, state text NOT NULL, blockhash text NOT NULL, intent text NOT NULL,
@@ -30,9 +32,11 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox(due) WHERE sent IS NULL;
 CREATE INDEX IF NOT EXISTS outbox_owner_due ON outbox(owner_id,due) WHERE sent IS NULL;
+CREATE INDEX IF NOT EXISTS outbox_sent ON outbox(sent) WHERE sent IS NOT NULL;
 CREATE TABLE IF NOT EXISTS force_audit (
  task text NOT NULL REFERENCES tasks(id), actor text NOT NULL, reason text NOT NULL, created integer NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER))
 );
+CREATE INDEX IF NOT EXISTS force_audit_task ON force_audit(task);
 
 -- An RPC-observed creation slot can survive a fork which discards the block.
 CREATE TABLE IF NOT EXISTS solana_origins (
@@ -47,3 +51,4 @@ CREATE TABLE IF NOT EXISTS broadcast_events (
  UNIQUE(event,network,hash,block_key)
 );
 CREATE INDEX IF NOT EXISTS broadcast_events_due ON broadcast_events(due) WHERE sent IS NULL;
+CREATE INDEX IF NOT EXISTS broadcast_events_sent ON broadcast_events(sent) WHERE sent IS NOT NULL;

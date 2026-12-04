@@ -44,6 +44,7 @@ type Service struct {
 	cfg   Config
 	http  *http.Client
 	box   cipher.AEAD
+	wake  chan struct{}
 }
 
 func New(cfg Config, st *Store, key []byte) (*Service, error) {
@@ -64,10 +65,10 @@ func New(cfg Config, st *Store, key []byte) (*Service, error) {
 	if cfg.TrackingHours == 0 {
 		cfg.TrackingHours = 24
 	}
-	if cfg.Workers < 1 || cfg.Workers > 128 || cfg.TrackingHours < 1 {
-		return nil, errors.New("invalid worker count or tracking duration")
+	if cfg.Workers < 1 || cfg.Workers > 128 || cfg.TrackingHours < 1 || cfg.RetentionHours < 0 {
+		return nil, errors.New("invalid worker count, tracking duration, or retention duration")
 	}
-	return &Service{st, cfg, &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, box}, nil
+	return &Service{st, cfg, &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, box, make(chan struct{}, 1)}, nil
 }
 
 type rpcError struct {
@@ -159,6 +160,7 @@ func classify(err error) sendResult {
 	// the same words and are not evidence that the node accepted the bytes.
 	switch msg {
 	case "already known", "alreadyknown", "already known transaction", "known transaction",
+		"transaction already imported",
 		"alreadyprocessed", "already processed", "this transaction has already been processed",
 		"transaction simulation failed: this transaction has already been processed":
 		return sendResult{state: "ALREADY_KNOWN", detail: err.Error()}

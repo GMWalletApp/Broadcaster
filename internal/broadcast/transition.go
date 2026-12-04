@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"time"
 )
 
@@ -28,25 +29,22 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		t.Evidence = bodyJSON(evidence)
 	}
 	t.Revision++
-	delay := 3 * time.Second
-	if t.Reason == "NO_AVAILABLE_PROVIDER" || t.State == "CHECKING_EXPIRY" {
-		delay = time.Second
-	}
-	if u.bump {
-		delay = 30 * time.Second
-	}
-	t.Next = time.Now().Add(delay)
+	now := time.Now()
+	t.Next = now.Add(nextTaskDue(t, u))
 	due := t.Next.UnixMilli()
+	var closedAt any
 	if t.State == "CLOSED" {
 		t.Next = time.Time{}
 		due = 0
+		closedAt = now.UnixMilli()
 	}
-	return s.Store.atomic(ctx, func(tx *sql.Tx) error {
+	var wokeSenderQueue bool
+	err := s.Store.atomic(ctx, func(tx *sql.Tx) error {
 		r, e := tx.ExecContext(ctx, `UPDATE tasks
             SET state=?, outcome=?, winner=?, consuming=?, execution=?, reason=?,
                 evidence=?, revision=?, due=?, forced=CASE WHEN ? THEN false ELSE forced END,
-                lease=NULL, lease_until=NULL
-            WHERE id=? AND lease=? AND revision=?`, t.State, t.Outcome, t.Winner, t.Consuming, t.Execution, t.Reason, []byte(t.Evidence), t.Revision, due, u.send && u.reason != "NO_AVAILABLE_PROVIDER", t.ID, token, t.Revision-1)
+                lease=NULL, lease_until=NULL, closed_at=?
+            WHERE id=? AND lease=? AND revision=?`, t.State, t.Outcome, t.Winner, t.Consuming, t.Execution, t.Reason, []byte(t.Evidence), t.Revision, due, u.send && u.reason != "NO_AVAILABLE_PROVIDER", closedAt, t.ID, token, t.Revision-1)
 		if e != nil {
 			return e
 		}
@@ -95,9 +93,22 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 				}
 			}
 		}
-		if t.State == "CLOSED" && t.Family == EVM {
-			if _, e = tx.ExecContext(ctx, "UPDATE tasks SET due=0 WHERE network=? AND sender=? AND state='QUEUED'", t.Network, t.Sender); e != nil {
-				return e
+		if t.Family == EVM {
+			pendingSent := false
+			if u.send {
+				for i := range t.Versions {
+					if t.Versions[i].Hash == t.Active && t.Versions[i].State == "PENDING" {
+						pendingSent = true
+						break
+					}
+				}
+			}
+			if t.State == "CLOSED" || pendingSent {
+				rQueue, e := tx.ExecContext(ctx, "UPDATE tasks SET due=0 WHERE family='evm' AND network=? AND sender=? AND state='QUEUED'", t.Network, t.Sender)
+				if e != nil {
+					return e
+				}
+				wokeSenderQueue = affected(rQueue) > 0
 			}
 		}
 		if s.cfg.BroadcastNotifications != nil && t.Winner != "" {
@@ -125,4 +136,27 @@ func (s *Service) finish(ctx context.Context, t Task, token string, u update) er
 		}
 		return nil
 	})
+	if err == nil {
+		slog.Debug("task transition committed", "task", t.ID, "family", t.Family, "network", t.Network, "state", t.State, "outcome", t.Outcome, "reason", t.Reason)
+		if t.State == "CLOSED" || wokeSenderQueue {
+			s.signal()
+		}
+	}
+	return err
+}
+
+func nextTaskDue(t Task, u update) time.Duration {
+	// New tasks spend their first seconds in the hot path: broadcast, receipt
+	// lookup, and auth diagnosis. A shorter due cuts the old fixed 3s wait.
+	// Old or terminal-adjacent tasks fall back to the normal 3s cadence.
+	if u.bump {
+		return 30 * time.Second
+	}
+	if u.state == "CHECKING_EXPIRY" || u.reason == "NO_AVAILABLE_PROVIDER" || u.reason == "NONCE_GAP" {
+		return time.Second
+	}
+	if (u.state == "TRACKING" || u.state == "CONFIRMING" || u.state == "READY") && !t.Created.IsZero() && time.Since(t.Created) < 15*time.Second {
+		return 500 * time.Millisecond
+	}
+	return 3 * time.Second
 }

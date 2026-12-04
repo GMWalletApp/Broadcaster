@@ -58,6 +58,19 @@ func Open(ctx context.Context, path string) (*Store, error) {
 
 func (s *Store) Close() { s.db.Close() }
 
+// hasDueTask avoids opening an immediate write transaction just to discover
+// that every worker is early. The atomic claim below repeats the predicate and
+// still owns the lease/serialization boundary.
+func (s *Store) hasDueTask(ctx context.Context) (bool, error) {
+	now := time.Now().UnixMilli()
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE state<>'CLOSED' AND due<=? AND (lease_until IS NULL OR lease_until<=?) LIMIT 1`, now, now).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *Store) atomic(ctx context.Context, fn func(*sql.Tx) error) error {
 	return s.transaction(ctx, false, fn)
 }
@@ -206,7 +219,7 @@ func (s *Store) submittedEVM(ctx context.Context, incoming Task, hash string) (T
 		}
 		var id, owner string
 		err = tx.QueryRowContext(ctx, `SELECT id,owner_id FROM tasks WHERE family='evm' AND state<>'CLOSED'
-			AND network=? AND sender=? AND nonce=?`, incoming.Network, incoming.Sender, incoming.Nonce).Scan(&id, &owner)
+			AND network=? AND sender=? AND length(nonce)=length(?) AND nonce=?`, incoming.Network, incoming.Sender, incoming.Nonce, incoming.Nonce).Scan(&id, &owner)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound
 		}
@@ -246,7 +259,7 @@ func (s *Store) submit(ctx context.Context, t Task, v Version) (Task, bool, erro
 		t.Active = v.Hash
 		t.Revision = 1
 		t.Created = time.Now().UTC()
-		r, e := tx.ExecContext(ctx, "INSERT INTO tasks(id,owner_id,family,network,sender,nonce,payment,state,active) VALUES(?1,?2,?3,?4,?5,nullif(?6,''),nullif(?7,''),?8,?9) ON CONFLICT DO NOTHING", t.ID, t.Owner, t.Family, t.Network, t.Sender, t.Nonce, t.Payment, t.State, t.Active)
+		r, e := tx.ExecContext(ctx, "INSERT INTO tasks(id,owner_id,family,network,sender,nonce,payment,state,active,due) VALUES(?1,?2,?3,?4,?5,nullif(?6,''),nullif(?7,''),?8,?9,1) ON CONFLICT DO NOTHING", t.ID, t.Owner, t.Family, t.Network, t.Sender, t.Nonce, t.Payment, t.State, t.Active)
 		if e != nil {
 			return e
 		}
@@ -320,7 +333,7 @@ func (s *Store) replace(ctx context.Context, owner, old string, input Task, v Ve
 		t.Reason = ""
 		t.Evidence = nil
 		t.Next = time.Now()
-		_, e = tx.ExecContext(ctx, "UPDATE tasks SET active=?2,state=?3,revision=?4,reason='',outcome='',execution='',winner='',consuming='',evidence=NULL,due=0,forced=false,lease=NULL,lease_until=NULL WHERE id=?1", t.ID, t.Active, t.State, t.Revision)
+		_, e = tx.ExecContext(ctx, "UPDATE tasks SET active=?2,state=?3,revision=?4,reason='',outcome='',execution='',winner='',consuming='',evidence=NULL,due=0,forced=false,lease=NULL,lease_until=NULL,closed_at=NULL WHERE id=?1", t.ID, t.Active, t.State, t.Revision)
 		if e != nil {
 			return e
 		}

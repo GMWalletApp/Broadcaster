@@ -16,6 +16,7 @@ Build and start the server from the repository root using the [quick start](../R
 | `clients[].webhook`, `webhookSecret` | HTTPS callback URL and signing secret (at least 24 bytes). Tokens and signing secrets can reference environment variables. |
 | `networks` | Keys are decimal EVM chain IDs, a Solana cluster name, or a native network name. Configure allowed Solana fee payers and the cluster genesis hash. |
 | `workers`, `trackingHours` | Defaults are four task workers and a 24-hour pre-inclusion tracking deadline for EVM and native families. Solana uses blockhash expiry and finalized history. |
+| `retentionHours` | Defaults to `0` (disabled). When positive, closed tasks and delivered notification history older than this many hours are removed. Undelivered outbox events and their tasks are retained. Set this explicitly for long-running deployments. |
 | `defaultProbeFile` | Signed probes for the built-in provider, relative to the configuration file. Existing `publicNodeProbeFile` configurations are supported. |
 
 For example, this client receives signed task results. Set both environment variables privately before startup.

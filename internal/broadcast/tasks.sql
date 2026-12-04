@@ -5,6 +5,6 @@ CREATE TABLE IF NOT EXISTS tasks (
  winner text NOT NULL DEFAULT '', consuming text NOT NULL DEFAULT '', execution text NOT NULL DEFAULT '',
  reason text NOT NULL DEFAULT '', evidence blob, revision integer NOT NULL DEFAULT 1,
  forced boolean NOT NULL DEFAULT false, created integer NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER)),
- due integer NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER)), lease text, lease_until integer,
+ due integer NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER)), lease text, lease_until integer, closed_at integer,
  UNIQUE(owner_id,network,payment)
 );
